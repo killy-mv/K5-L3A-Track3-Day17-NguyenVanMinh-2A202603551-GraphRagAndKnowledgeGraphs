@@ -45,8 +45,58 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    out = []
+    path = []
+    lines = []
+    in_code = False
+
+    def flush():
+        breadcrumb = " > ".join([page["title"]] + [title for _, title in path])
+        # Split only at paragraph boundaries outside fenced code.
+        blocks, block = [], []
+        fenced = False
+        for line in lines:
+            if _FENCE.match(line.lstrip()):
+                fenced = not fenced
+            if not fenced and not line.strip():
+                if block:
+                    blocks.append("\n".join(block).strip())
+                    block = []
+            else:
+                block.append(line)
+        if block:
+            blocks.append("\n".join(block).strip())
+        current = ""
+        for part in filter(None, blocks):
+            combined = current + "\n\n" + part if current else part
+            if current and len(breadcrumb) + 2 + len(combined) > max_chars:
+                out.append(_chunk(page, len(out), breadcrumb, breadcrumb + "\n\n" + current))
+                current = part
+            else:
+                current = combined
+        if current:
+            out.append(_chunk(page, len(out), breadcrumb, breadcrumb + "\n\n" + current))
+        lines.clear()
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line.lstrip()):
+            in_code = not in_code
+            lines.append(line)
+            continue
+        match = _HEADING.match(line) if not in_code else None
+        if match:
+            flush()
+            level = len(match.group(1))
+            while path and path[-1][0] >= level:
+                path.pop()
+            if level > 1:
+                path.append((level, match.group(2).strip()))
+        else:
+            lines.append(line)
+    flush()
+    return out
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

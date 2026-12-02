@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import random
 import time
 from collections import defaultdict
 
@@ -43,8 +45,8 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    target = set(gold)
+    return len(set(pages) & target) / len(target) if target else None
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +66,20 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q['type'] == 'unanswerable' and ABSTAIN in answer.lower():
+        return {'score': 1.0, 'reason': 'Correct abstention.'}
+    prompt = chr(10).join(['Question: ' + q['question'], 'Reference: ' + json.dumps(q['expected'], ensure_ascii=False), 'Candidate answer: ' + answer])
+    raw = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier='strong', max_tokens=2048), default={})
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        value = float(raw.get('score', 0))
+        if not math.isfinite(value): value = 0.0
+    except (ValueError, TypeError):
+        value = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda x: abs(x-value))
+    reason = raw.get('reason')
+    return {'score': score, 'reason': reason if isinstance(reason,str) else 'Invalid or missing judge explanation.'}
 
 
 # --------------------------------------------------------------------------- run
@@ -76,8 +90,11 @@ def run_one(system: str, fn, q: dict) -> dict:
     try:
         out = fn(q["question"])
         error = None
-    except Exception as e:                                   # a broken system must not kill the run
-        out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
+    except Exception as e:
+        # Fail fast in real runs: API failures must not become scored answers.
+        if config.LLM_PROVIDER != 'stub':
+            raise
+        out, error = {"answer": "", "pages": []}, type(e).__name__
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
     verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
@@ -91,6 +108,7 @@ def run_one(system: str, fn, q: dict) -> dict:
             # USD per 1M tokens (in, out) for the tiers this run used, so the report states the
             # prices the cost was computed with rather than whatever .env holds at report time.
             "price": {t: list(config.PRICE[t]) for t, (tin, tout) in u.by_tier.items() if tin or tout},
+            "model": config.MODEL_STRONG, "controller_model": config.MODEL_FAST,
             "steps": out.get("steps"),
             "context_tokens": out.get("context_tokens")}
 
@@ -103,10 +121,14 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        existing = [json.loads(line) for line in RESULTS.read_text(encoding='utf-8').splitlines() if line.strip()]
+        for row in existing:
+            if not row.get('error') and (row.get('model'), row.get('controller_model')) != (config.MODEL_STRONG, config.MODEL_FAST):
+                raise ValueError('Existing benchmark uses a different model configuration; archive results before changing models.')
+        done = {(r['system'],r['id']) for r in existing if not r.get('error')}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    with RESULTS.open("a", encoding="utf-8") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
@@ -148,7 +170,7 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = [json.loads(line) for line in RESULTS.read_text(encoding="utf-8").splitlines()]
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
@@ -157,7 +179,8 @@ def report() -> str:
     types = sorted({r["type"] for r in latest.values()})
     lines = ["# Benchmark results", "",
              f"{len({r['id'] for r in latest.values()})} questions · generator = MODEL_STRONG "
-             f"(`{config.MODEL_STRONG}`) · judge = same model, judge cost excluded", "",
+             f"({', '.join(sorted({r.get('model', config.MODEL_STRONG) for r in latest.values()}))}) · judge = same model, judge cost excluded", "",
+             f"Completed {len(latest)}/{len(_systems()) * len(load_questions())} system-question pairs.", "",
              _price_line(latest.values()), "",
              "| system | accuracy | gold-page recall | latency (s) | LLM calls | tokens in / out | cost / q (USD) | errors |",
              "|---|---|---|---|---|---|---|---|"]
@@ -185,11 +208,22 @@ def report() -> str:
     for qid in sorted({r["id"] for r in latest.values()}):
         typ = next(r["type"] for r in latest.values() if r["id"] == qid)
         lines.append(f"| {qid} | {typ} | " + " | ".join(_fmt(latest.get((s, qid), {}).get("score"), nd=1) for s in order) + " |")
+    lines += ['', '## Paired bootstrap: accuracy difference vs flat (95% CI, 1000 resamples)', '', '| system | n | difference (pp) | 95% CI (pp) |', '|---|---:|---:|---|']
+    if 'flat' in by_sys:
+        for system in order:
+            if system == 'flat': continue
+            ids = sorted(qid for (ss,qid), row in latest.items() if ss==system and not row.get('error') and ('flat',qid) in latest and not latest['flat',qid].get('error'))
+            if len(ids) != len(load_questions()): continue
+            delta = [latest[system,qid]['score']-latest['flat',qid]['score'] for qid in ids]
+            rng = random.Random(17)
+            samples = sorted(sum(rng.choices(delta,k=len(delta)))/len(delta) for _ in range(1000))
+            lo, hi = samples[24],samples[974]
+            lines.append(f'| {system} | {len(delta)} | {100*sum(delta)/len(delta):+.1f} | [{100*lo:+.1f}, {100*hi:+.1f}] |')
     lines += ["", "Prices come from PRICE_* in .env at run time (placeholders unless you set them); "
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
 
 

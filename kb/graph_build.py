@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from collections import Counter, defaultdict
 
@@ -82,8 +83,28 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    slugs = {p['slug'] for p in pages}
+    membership = set()
+    def edge(a, b, rel, source):
+        g.add_edge(a, b, relation=rel, layer='deterministic', source=source)
+    for page in pages:
+        slug = page['slug']; pid = 'page:' + slug; section = page['section']; sid = 'section:' + section
+        g.add_node(pid, type='Page', label=page['title'], title=page['title'], section=section)
+        g.add_node(sid, type='Section', label=section)
+        edge(pid, sid, 'IN_SECTION', slug)
+        if page.get('next') in slugs:
+            edge(pid, 'page:' + page['next'], 'NEXT', slug)
+        for link in sorted(set(page.get('links', [])) & slugs):
+            edge(pid, 'page:' + link, 'LINKS_TO', slug)
+        for symbol in sorted(set(page.get('symbols', []))):
+            sym = 'sym:' + symbol
+            g.add_node(sym, type='Symbol', label=symbol)
+            edge(pid, sym, 'MENTIONS', slug)
+            if '.' in symbol:
+                obj = symbol.split('.', 1)[0]; oid = 'obj:' + obj
+                g.add_node(oid, type='Object', label=obj)
+                if (sym, oid) not in membership:
+                    edge(sym, oid, 'MEMBER_OF', 'api'); membership.add((sym, oid))
 
 
 # ------------------------------------------------------------------ (b) layer
@@ -91,30 +112,52 @@ def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
     relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
     "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    text = page['markdown']
+    prompt = 'Page: ' + page['slug'] + chr(10) + text
+    raw = llm.chat(prompt, system=EXTRACT_SYSTEM, tier='strong', max_tokens=8192)
+    rows = llm.parse_json(raw, default=None)
+    if not isinstance(rows, list):
+        raw = llm.chat(prompt + chr(10) + 'Return a valid JSON array only, even if empty.', system=EXTRACT_SYSTEM, tier='strong', max_tokens=8192)
+        rows = llm.parse_json(raw, default=None)
+    if not isinstance(rows, list):
+        raise ValueError('Invalid triple JSON for ' + page['slug'])
+    counts = Counter(total=len(rows)); accepted = []; seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip() for k in ('head','tail','head_type','tail_type','relation','evidence')):
+            counts['ontology'] += 1; continue
+        if row['relation'] not in RELATIONS or row['head_type'] not in ENTITY_TYPES or row['tail_type'] not in ENTITY_TYPES or not canon(row['head']) or not canon(row['tail']):
+            counts['ontology'] += 1; continue
+        if not evidence_ok(row['evidence'], text):
+            counts['evidence'] += 1; continue
+        key = (canon(row['head']), row['relation'], canon(row['tail']))
+        if key in seen or len(accepted) >= 12:
+            counts['duplicate_or_cap'] += 1; continue
+        seen.add(key)
+        accepted.append({**{k: row[k].strip() for k in ('head','tail','head_type','tail_type','relation','evidence')}, 'source': page['slug']})
+    counts['accepted'] = len(accepted)
+    if os.getenv('LLM_PROVIDER', config.LLM_PROVIDER) != 'stub':
+        path = config.OUT / 'triple_validation.json'
+        with llm._lock:
+            audit = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            audit[page['slug']] = dict(counts)
+            tmp = path.with_suffix('.tmp'); tmp.write_text(json.dumps(audit, indent=2), encoding='utf-8'); tmp.replace(path)
+    return accepted
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
-    cached: dict[str, list] = {}
-    if TRIPLE_FILE.exists():
-        for line in TRIPLE_FILE.read_text().splitlines():
-            row = json.loads(line)
-            cached.setdefault(row["source"], []).append(row)
-        done = set(json.loads((config.OUT / "triples_done.json").read_text())) \
-            if (config.OUT / "triples_done.json").exists() else set(cached)
-    else:
-        done = set()
-    todo = [p for p in pages if p["slug"] not in done]
-    if todo:
-        print(f"  extracting triples from {len(todo)} pages with {config.WORKERS} workers ...")
-        with TRIPLE_FILE.open("a") as f:
-            for page, triples in zip(todo, llm.imap(extract_triples, todo)):
-                cached[page["slug"]] = triples
-                done.add(page["slug"])
-                for t in triples:
-                    f.write(json.dumps(t, ensure_ascii=False) + "\n")
-        (config.OUT / "triples_done.json").write_text(json.dumps(sorted(done)))
+    cached = {}
+    done = set()
+    # Replay the LLM cache, not just accepted triples, so costs and validation counts survive restarts.
+    with TRIPLE_FILE.open('w', encoding='utf-8') as f:
+        for page, triples in zip(pages, llm.imap(extract_triples, pages)):
+            cached[page['slug']] = triples
+            done.add(page['slug'])
+            for t in triples:
+                f.write(json.dumps(t, ensure_ascii=False) + chr(10))
+            f.flush()
+            path = config.OUT / 'triples_done.json'; tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(sorted(done)), encoding='utf-8'); tmp.replace(path)
+            print(f"  triples {len(done)}/{len(pages)}: {page['slug']} ({len(triples)} accepted)", flush=True)
     symbols = {canon(d["label"]): n for n, d in g.nodes(data=True) if d.get("type") == "Symbol"}
     triples = [t for p in pages for t in cached.get(p["slug"], [])]
     for t in triples:
@@ -138,8 +181,24 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    mentions = set(); concepts = defaultdict(set)
+    for a, b, d in list(g.edges(data=True)):
+        if d.get('relation') == 'MENTIONS':
+            concepts[a].add(b)
+        if d.get('layer') == 'llm':
+            page = 'page:' + d['source']
+            if page in g:
+                for ent in (a, b):
+                    mentions.add((ent, page)); concepts[page].add(ent)
+    for ent, page in sorted(mentions):
+        g.add_edge(ent, page, relation='MENTIONED_IN', layer='derived', source=page[5:])
+    pages = sorted(concepts)
+    for i, a in enumerate(pages):
+        for b in pages[i+1:]:
+            weight = len(concepts[a] & concepts[b])
+            if weight >= min_shared:
+                for u, v in ((a,b),(b,a)):
+                    g.add_edge(u,v,relation='RELATED',layer='derived',source='derived',weight=weight)
 
 
 # --------------------------------------------------------- stretch: similar layer
@@ -174,6 +233,7 @@ def build(use_llm: bool = True, limit: int | None = None,
     stats = {"nodes": g.number_of_nodes(), "edges": g.number_of_edges(),
              "node_types": dict(Counter(d.get("type") for _, d in g.nodes(data=True)).most_common()),
              "relations": dict(Counter(d["relation"] for *_, d in g.edges(data=True)).most_common()),
+             "layers": dict(Counter(d["layer"] for *_, d in g.edges(data=True)).most_common()),
              "calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
     if use_llm and not limit:
